@@ -1,39 +1,30 @@
 /**
- * brain.js — el "cerebro" que genera la publicación.
+ * brain.js — genera la publicación (texto) y prompts de imagen.
  *
- * Dos modos, automáticos según la configuración:
- *   1. Si hay GROQ_API_KEY  -> usa un modelo real (Groq, gratis) y devuelve
- *      texto de calidad. Groq es una API compatible con OpenAI, muy rápida y
- *      con un plan gratuito generoso.
- *   2. Si NO hay clave      -> usa un generador de plantillas (heurístico).
- *      No es "inteligente", pero funciona sin costo ni modelo, ideal para
- *      probar todo el flujo de punta a punta desde ya.
- *
- * En ambos casos devuelve SIEMPRE el mismo formato (el "contrato"):
- *   { content: string, hashtags: string[], suggestions: string[] }
+ * Texto: Groq (si hay GROQ_API_KEY) o plantillas.
+ * Imagen: se genera con Pollinations (gratis, sin clave). Si hay Groq, primero
+ * convertimos el tema en un buen prompt de imagen en inglés (los modelos de
+ * imagen rinden mejor así); si no, usamos el tema tal cual.
  */
 
 const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
 
-/** Punto de entrada: genera una publicación a partir del prompt. */
+/* ============ TEXTO ============ */
 export async function generatePost({ prompt, network, tone }) {
   if (process.env.GROQ_API_KEY) {
     try {
       return await generateWithGroq({ prompt, network, tone });
     } catch (err) {
       console.error('[brain] Groq falló, uso plantilla:', err.message);
-      // Si el modelo falla, no dejamos al usuario sin respuesta.
       return generateWithTemplate({ prompt, network });
     }
   }
   return generateWithTemplate({ prompt, network });
 }
 
-/* ---------- Modo 1: modelo real (Groq, gratis) ---------- */
 async function generateWithGroq({ prompt, network, tone }) {
   const net = network ? ` para ${network}` : '';
   const toneTxt = tone ? ` Tono: ${tone}.` : '';
-
   const system =
     'Eres un experto en marketing de redes sociales. Escribes publicaciones ' +
     'atractivas, claras y en español. Respondes SIEMPRE en JSON válido, sin texto extra.';
@@ -46,26 +37,17 @@ async function generateWithGroq({ prompt, network, tone }) {
 
   const res = await fetch(GROQ_URL, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
-    },
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.GROQ_API_KEY}` },
     body: JSON.stringify({
       model: process.env.GROQ_MODEL || 'llama-3.1-8b-instant',
-      messages: [
-        { role: 'system', content: system },
-        { role: 'user', content: user },
-      ],
+      messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
       temperature: 0.8,
       response_format: { type: 'json_object' },
     }),
   });
-
   if (!res.ok) throw new Error(`Groq HTTP ${res.status}`);
   const data = await res.json();
-  const raw = data.choices?.[0]?.message?.content ?? '{}';
-  const parsed = JSON.parse(raw);
-
+  const parsed = JSON.parse(data.choices?.[0]?.message?.content ?? '{}');
   return {
     content: String(parsed.content ?? '').trim() || `Publicación sobre ${prompt}`,
     hashtags: Array.isArray(parsed.hashtags) ? parsed.hashtags.slice(0, 8) : [],
@@ -73,11 +55,9 @@ async function generateWithGroq({ prompt, network, tone }) {
   };
 }
 
-/* ---------- Modo 2: plantillas (gratis, sin modelo) ---------- */
 function generateWithTemplate({ prompt, network }) {
   const topic = (prompt || 'tu marca').trim().replace(/\.$/, '');
   const cap = topic.charAt(0).toUpperCase() + topic.slice(1);
-
   const openers = [
     `✨ ${cap}: esto es justo lo que estabas esperando.`,
     `🚀 Hablemos de ${topic}. Te contamos por qué importa.`,
@@ -90,19 +70,53 @@ function generateWithTemplate({ prompt, network }) {
     'Comparte con alguien a quien le sirva. 🙌',
     'Escríbenos para más información. 💬',
   ];
-
-  const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+  const pick = (a) => a[Math.floor(Math.random() * a.length)];
   const words = topic.toLowerCase().split(/\s+/).filter((w) => w.length > 3).slice(0, 3);
   const hashtags = ['#marketing', '#redessociales', ...words.map((w) => '#' + w.replace(/[^a-záéíóúñ0-9]/gi, ''))]
-    .filter((h) => h.length > 1)
-    .slice(0, 6);
-
-  const content = `${pick(openers)}\n\n${pick(closers)}`;
-  const suggestions = [
-    network === 'instagram'
+    .filter((h) => h.length > 1).slice(0, 6);
+  return {
+    content: `${pick(openers)}\n\n${pick(closers)}`,
+    hashtags,
+    suggestions: [network === 'instagram'
       ? 'En Instagram, acompaña este texto con una imagen llamativa.'
-      : 'Publica entre semana por la tarde para mayor alcance.',
-  ];
+      : 'Publica entre semana por la tarde para mayor alcance.'],
+  };
+}
 
-  return { content, hashtags, suggestions };
+/* ============ IMAGEN ============ */
+
+/** Convierte el tema en un prompt de imagen en inglés (mejor calidad). */
+async function enhanceImagePrompt(topic) {
+  if (!process.env.GROQ_API_KEY) return topic;
+  try {
+    const res = await fetch(GROQ_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.GROQ_API_KEY}` },
+      body: JSON.stringify({
+        model: process.env.GROQ_MODEL || 'llama-3.1-8b-instant',
+        messages: [
+          { role: 'system', content: 'You turn a social media topic into a short, vivid ENGLISH prompt for an AI image generator. Output ONLY the prompt in one line: a realistic, attractive, professional photo. No quotes, no extra text.' },
+          { role: 'user', content: `Topic: "${topic}". Write the image prompt.` },
+        ],
+        temperature: 0.7,
+      }),
+    });
+    if (!res.ok) return topic;
+    const data = await res.json();
+    const out = String(data.choices?.[0]?.message?.content ?? '').trim().replace(/^["']|["']$/g, '');
+    return out || topic;
+  } catch {
+    return topic;
+  }
+}
+
+/** Genera la URL de una imagen con Pollinations (gratis). La imagen se crea al abrir la URL. */
+export async function generateImage({ prompt }) {
+  const enhanced = await enhanceImagePrompt(prompt);
+  const finalPrompt = `${enhanced}, high quality, professional photography, social media post`;
+  const seed = Math.floor(Math.random() * 1_000_000);
+  const imageUrl =
+    `https://image.pollinations.ai/prompt/${encodeURIComponent(finalPrompt)}` +
+    `?width=1024&height=1024&nologo=true&model=flux&seed=${seed}`;
+  return { imageUrl, prompt: enhanced };
 }
