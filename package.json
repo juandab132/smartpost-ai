@@ -1,7 +1,7 @@
 {
   "name": "smartpost-ai",
-  "version": "1.0.0",
-  "description": "Backend de IA de SmartPost — genera publicaciones a partir de un prompt.",
+  "version": "2.0.0",
+  "description": "Backend de IA de SmartPost — texto, hashtags e imágenes con Google Gemini.",
   "type": "module",
   "main": "src/index.js",
   "scripts": {

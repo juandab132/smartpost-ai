@@ -1,12 +1,21 @@
 import 'dotenv/config';
 import cors from 'cors';
 import express from 'express';
-import { generatePost, generateImage } from './brain.js';
+import {
+  engineInfo,
+  generateImage,
+  generatePost,
+  runAgent,
+  suggestHashtags,
+  translateImagePrompt,
+} from './brain.js';
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '1mb' }));
+// Las imágenes vuelven en base64: el cuerpo de salida es grande, el de entrada no.
+app.use(express.json({ limit: '2mb' }));
 
+/** Clave compartida con el backend principal (opcional pero recomendada). */
 const checkSecret = (req, res) => {
   const secret = process.env.AI_SHARED_SECRET;
   if (secret && req.get('x-ai-key') !== secret) {
@@ -16,40 +25,120 @@ const checkSecret = (req, res) => {
   return true;
 };
 
-app.get('/health', (_req, res) => res.json({ status: 'ok' }));
-
-// Texto
-app.post('/generate', async (req, res) => {
+/** Envuelve un handler async y responde 500 con un mensaje legible. */
+const handler = (name, fn) => async (req, res) => {
   if (!checkSecret(req, res)) return;
-  const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
-  if (!prompt) return res.status(400).json({ error: 'Falta el campo "prompt"' });
-  const usingGroq = Boolean(process.env.GROQ_API_KEY);
-  console.log(`📝 /generate — "${prompt.slice(0, 50)}" (modo: ${usingGroq ? 'Groq' : 'plantillas'})`);
   try {
-    res.json(await generatePost({ prompt, network: req.body?.network, tone: req.body?.tone }));
+    res.json(await fn(req));
   } catch (err) {
-    console.error('[generate] error:', err);
-    res.status(500).json({ error: 'No se pudo generar la publicación' });
+    console.error(`[${name}]`, err);
+    res.status(502).json({ error: err.message || `No se pudo completar ${name}` });
   }
-});
+};
 
-// Imagen
-app.post('/generate-image', async (req, res) => {
-  if (!checkSecret(req, res)) return;
-  const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
-  if (!prompt) return res.status(400).json({ error: 'Falta el campo "prompt"' });
-  console.log(`🖼️  /generate-image — "${prompt.slice(0, 50)}"`);
-  try {
-    res.json(await generateImage({ prompt }));
-  } catch (err) {
-    console.error('[generate-image] error:', err);
-    res.status(500).json({ error: 'No se pudo generar la imagen' });
-  }
-});
+app.get('/health', (_req, res) => res.json({ status: 'ok', ...engineInfo() }));
+app.get('/status', (_req, res) => res.json(engineInfo()));
+
+/* -------------------------------------------------------------------------- */
+/*  Texto                                                                     */
+/* -------------------------------------------------------------------------- */
+
+// POST /generate → { content, variants, hashtags, suggestions }
+app.post(
+  '/generate',
+  handler('generate', (req) => {
+    const prompt = String(req.body?.prompt ?? '').trim();
+    if (!prompt) throw new Error('Falta el campo "prompt"');
+    console.log(`📝 /generate — "${prompt.slice(0, 60)}"`);
+    return generatePost({
+      prompt,
+      network: req.body?.network,
+      tone: req.body?.tone,
+      variants: req.body?.variants,
+    });
+  }),
+);
+
+// POST /hashtags → { hashtags }
+app.post(
+  '/hashtags',
+  handler('hashtags', (req) => {
+    const content = String(req.body?.content ?? '').trim();
+    if (!content) throw new Error('Falta el campo "content"');
+    console.log(`#️⃣  /hashtags — "${content.slice(0, 40)}"`);
+    return suggestHashtags({
+      content,
+      network: req.body?.network,
+      sector: req.body?.sector,
+      brand: req.body?.brand,
+      postType: req.body?.postType,
+      exclude: Array.isArray(req.body?.exclude) ? req.body.exclude : [],
+    });
+  }),
+);
+
+// POST /translate-prompt → { prompt } (idea en español → prompt de imagen en inglés)
+app.post(
+  '/translate-prompt',
+  handler('translate-prompt', async (req) => {
+    const prompt = String(req.body?.prompt ?? '').trim();
+    if (!prompt) throw new Error('Falta el campo "prompt"');
+    return { prompt: await translateImagePrompt({ prompt, style: req.body?.style }) };
+  }),
+);
+
+/* -------------------------------------------------------------------------- */
+/*  Imagen                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * POST /generate-image
+ * Con Gemini devuelve { imageBase64, mimeType, prompt }.
+ * Sin Gemini devuelve { imageUrl, prompt } (Pollinations).
+ * El backend principal sube el base64 a R2 y guarda una URL permanente.
+ */
+app.post(
+  '/generate-image',
+  handler('generate-image', (req) => {
+    const prompt = String(req.body?.prompt ?? '').trim();
+    if (!prompt) throw new Error('Falta el campo "prompt"');
+    console.log(`🖼️  /generate-image — "${prompt.slice(0, 60)}" (${engineInfo().image})`);
+    return generateImage({
+      prompt,
+      aspect: req.body?.aspect,
+      style: req.body?.style,
+      seed: req.body?.seed,
+      // Si el backend ya tradujo el prompt, no lo volvemos a traducir.
+      translate: req.body?.translate === true,
+    });
+  }),
+);
+
+/* -------------------------------------------------------------------------- */
+/*  Agente                                                                    */
+/* -------------------------------------------------------------------------- */
+
+// POST /agent → { reply, action? }
+app.post(
+  '/agent',
+  handler('agent', (req) => {
+    const message = String(req.body?.message ?? '').trim();
+    if (!message) throw new Error('Falta el campo "message"');
+    console.log(`🤖 /agent — "${message.slice(0, 60)}"`);
+    return runAgent({
+      message,
+      history: Array.isArray(req.body?.history) ? req.body.history : [],
+      tools: Array.isArray(req.body?.tools) ? req.body.tools : [],
+    });
+  }),
+);
 
 const port = process.env.PORT || 8000;
 app.listen(port, () => {
-  const usingGroq = Boolean(process.env.GROQ_API_KEY);
+  const { text, image } = engineInfo();
   console.log(`🤖 SmartPost AI escuchando en :${port}`);
-  console.log(`   Texto: ${usingGroq ? '✅ Groq (IA real)' : '⚠️  plantillas'} · Imágenes: ✅ Pollinations (gratis)`);
+  console.log(`   Texto: ${text} · Imágenes: ${image}`);
+  if (text === 'plantillas') {
+    console.warn('   ⚠️  Sin GEMINI_API_KEY ni GROQ_API_KEY: se usan plantillas de ejemplo.');
+  }
 });

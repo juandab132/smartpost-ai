@@ -1,122 +1,419 @@
 /**
- * brain.js — genera la publicación (texto) y prompts de imagen.
+ * brain.js — el "cerebro" de SmartPost AI.
  *
- * Texto: Groq (si hay GROQ_API_KEY) o plantillas.
- * Imagen: se genera con Pollinations (gratis, sin clave). Si hay Groq, primero
- * convertimos el tema en un buen prompt de imagen en inglés (los modelos de
- * imagen rinden mejor así); si no, usamos el tema tal cual.
+ * Orden de preferencia:
+ *   1. Gemini  (GEMINI_API_KEY) — texto E imágenes. Es el camino recomendado.
+ *   2. Groq    (GROQ_API_KEY)   — solo texto, respaldo si Gemini falla.
+ *   3. Plantillas / Pollinations — último recurso, sin ninguna clave.
+ *
+ * Contrato de salida (NO cambiar, el backend de SmartPost depende de él):
+ *   generatePost()     → { content, hashtags, suggestions, variants? }
+ *   suggestHashtags()  → { hashtags }
+ *   translateImagePrompt() → string (prompt en inglés)
+ *   generateImage()    → { imageBase64, mimeType, prompt } | { imageUrl, prompt }
  */
 
-const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
+import { geminiImage, geminiJson, geminiText, hasGemini } from './gemini.js';
 
-/* ============ TEXTO ============ */
-export async function generatePost({ prompt, network, tone }) {
-  if (process.env.GROQ_API_KEY) {
+const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
+const hasGroq = () => Boolean(process.env.GROQ_API_KEY);
+
+/** Qué motor está activo (para /health y /status). */
+export function engineInfo() {
+  return {
+    text: hasGemini() ? 'gemini' : hasGroq() ? 'groq' : 'plantillas',
+    image: hasGemini() ? 'gemini' : 'pollinations',
+    ready: hasGemini() || hasGroq(),
+  };
+}
+
+/* ========================================================================== */
+/*  TEXTO — publicaciones                                                     */
+/* ========================================================================== */
+
+const NET_LABEL = { facebook: 'Facebook', instagram: 'Instagram' };
+/** Límite de caracteres razonable por red (guía para el modelo). */
+const NET_LIMIT = { facebook: 1200, instagram: 2200 };
+
+export async function generatePost({ prompt, network, tone, variants = 1 }) {
+  const net = NET_LABEL[network] ?? 'redes sociales';
+  const limit = NET_LIMIT[network] ?? 1500;
+  const n = Math.min(3, Math.max(1, Number(variants) || 1));
+
+  const system =
+    'Eres un experto en marketing de redes sociales que escribe copys en el MISMO idioma ' +
+    'que el tema recibido (normalmente español). Respetas ESTRICTAMENTE el tema, los datos y ' +
+    'las palabras clave del usuario: nunca inventas marcas, cifras, promociones ni enlaces. ' +
+    'Respondes SIEMPRE con JSON válido, sin texto adicional ni bloques de código.';
+
+  const user = [
+    `Red social: ${net}. Máximo ${limit} caracteres por publicación.`,
+    tone ? `Tono: ${tone}.` : '',
+    `Tema o instrucción del usuario: """${String(prompt).slice(0, 4000)}"""`,
+    '',
+    'Devuelve un JSON con esta forma EXACTA:',
+    '{',
+    `  "content": "el texto de la publicación, listo para publicar, con emojis moderados",`,
+    n > 1
+      ? `  "variants": ["${n} versiones alternativas del mismo mensaje, con enfoques distintos"],`
+      : '',
+    '  "hashtags": ["#uno", "#dos"],',
+    '  "suggestions": ["una recomendación breve y accionable para publicar mejor"]',
+    '}',
+    'No incluyas los hashtags dentro de "content": van solo en el array "hashtags".',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  if (hasGemini()) {
     try {
-      return await generateWithGroq({ prompt, network, tone });
+      return normalizePost(await geminiJson({ system, user, temperature: 0.85 }), prompt);
     } catch (err) {
-      console.error('[brain] Groq falló, uso plantilla:', err.message);
-      return generateWithTemplate({ prompt, network });
+      console.error('[brain] Gemini falló:', err.message);
+    }
+  }
+  if (hasGroq()) {
+    try {
+      return normalizePost(await groqJson(system, user), prompt);
+    } catch (err) {
+      console.error('[brain] Groq falló:', err.message);
     }
   }
   return generateWithTemplate({ prompt, network });
 }
 
-async function generateWithGroq({ prompt, network, tone }) {
-  const net = network ? ` para ${network}` : '';
-  const toneTxt = tone ? ` Tono: ${tone}.` : '';
-  const system =
-    'Eres un experto en marketing de redes sociales. Escribes publicaciones ' +
-    'atractivas, claras y en español. Respondes SIEMPRE en JSON válido, sin texto extra.';
-  const user =
-    `Crea una publicación de redes sociales${net} sobre: "${prompt}".${toneTxt} ` +
-    'Devuelve un JSON con esta forma exacta: ' +
-    '{"content": "el texto del post (2-4 frases, con emojis si encajan)", ' +
-    '"hashtags": ["#uno","#dos","#tres"], ' +
-    '"suggestions": ["una recomendación breve para publicar mejor"]}';
+function normalizePost(parsed, fallbackPrompt) {
+  const clean = (s) => String(s ?? '').replace(/^```[a-z]*\n?|```$/g, '').trim();
+  return {
+    content: clean(parsed.content) || `Publicación sobre ${fallbackPrompt}`,
+    variants: Array.isArray(parsed.variants) ? parsed.variants.map(clean).filter(Boolean).slice(0, 3) : [],
+    hashtags: Array.isArray(parsed.hashtags) ? parsed.hashtags.slice(0, 12) : [],
+    suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions.slice(0, 3) : [],
+  };
+}
 
+async function groqJson(system, user) {
   const res = await fetch(GROQ_URL, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.GROQ_API_KEY}` },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+    },
     body: JSON.stringify({
-      model: process.env.GROQ_MODEL || 'llama-3.1-8b-instant',
-      messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+      model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ],
       temperature: 0.8,
       response_format: { type: 'json_object' },
     }),
+    signal: AbortSignal.timeout(30_000),
   });
   if (!res.ok) throw new Error(`Groq HTTP ${res.status}`);
   const data = await res.json();
-  const parsed = JSON.parse(data.choices?.[0]?.message?.content ?? '{}');
-  return {
-    content: String(parsed.content ?? '').trim() || `Publicación sobre ${prompt}`,
-    hashtags: Array.isArray(parsed.hashtags) ? parsed.hashtags.slice(0, 8) : [],
-    suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions.slice(0, 3) : [],
-  };
+  return JSON.parse(data.choices?.[0]?.message?.content ?? '{}');
 }
 
 function generateWithTemplate({ prompt, network }) {
   const topic = (prompt || 'tu marca').trim().replace(/\.$/, '');
   const cap = topic.charAt(0).toUpperCase() + topic.slice(1);
-  const openers = [
-    `✨ ${cap}: esto es justo lo que estabas esperando.`,
-    `🚀 Hablemos de ${topic}. Te contamos por qué importa.`,
-    `📣 Novedad sobre ${topic} — no te lo pierdas.`,
-    `💡 ${cap} explicado en segundos.`,
-  ];
-  const closers = [
-    '¿Qué opinas? Cuéntanos en los comentarios 👇',
-    'Guarda este post para tenerlo a mano. 🔖',
-    'Comparte con alguien a quien le sirva. 🙌',
-    'Escríbenos para más información. 💬',
-  ];
   const pick = (a) => a[Math.floor(Math.random() * a.length)];
   const words = topic.toLowerCase().split(/\s+/).filter((w) => w.length > 3).slice(0, 3);
-  const hashtags = ['#marketing', '#redessociales', ...words.map((w) => '#' + w.replace(/[^a-záéíóúñ0-9]/gi, ''))]
-    .filter((h) => h.length > 1).slice(0, 6);
   return {
-    content: `${pick(openers)}\n\n${pick(closers)}`,
-    hashtags,
-    suggestions: [network === 'instagram'
-      ? 'En Instagram, acompaña este texto con una imagen llamativa.'
-      : 'Publica entre semana por la tarde para mayor alcance.'],
+    content: `${pick([
+      `✨ ${cap}: esto es justo lo que estabas esperando.`,
+      `🚀 Hablemos de ${topic}. Te contamos por qué importa.`,
+      `📣 Novedad sobre ${topic} — no te lo pierdas.`,
+    ])}\n\n${pick([
+      '¿Qué opinas? Cuéntanos en los comentarios 👇',
+      'Guarda este post para tenerlo a mano. 🔖',
+      'Comparte con alguien a quien le sirva. 🙌',
+    ])}`,
+    variants: [],
+    hashtags: ['#marketing', '#redessociales', ...words.map((w) => '#' + w.replace(/[^a-záéíóúñ0-9]/gi, ''))]
+      .filter((h) => h.length > 1)
+      .slice(0, 6),
+    suggestions: [
+      network === 'instagram'
+        ? 'En Instagram, acompaña este texto con una imagen llamativa.'
+        : 'Publica entre semana por la tarde para mayor alcance.',
+    ],
   };
 }
 
-/* ============ IMAGEN ============ */
+/* ========================================================================== */
+/*  TEXTO — hashtags                                                          */
+/* ========================================================================== */
 
-/** Convierte el tema en un prompt de imagen en inglés (mejor calidad). */
-async function enhanceImagePrompt(topic) {
-  if (!process.env.GROQ_API_KEY) return topic;
-  try {
-    const res = await fetch(GROQ_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.GROQ_API_KEY}` },
-      body: JSON.stringify({
-        model: process.env.GROQ_MODEL || 'llama-3.1-8b-instant',
-        messages: [
-          { role: 'system', content: 'You turn a social media topic into a short, vivid ENGLISH prompt for an AI image generator. Output ONLY the prompt in one line: a realistic, attractive, professional photo. No quotes, no extra text.' },
-          { role: 'user', content: `Topic: "${topic}". Write the image prompt.` },
-        ],
-        temperature: 0.7,
-      }),
-    });
-    if (!res.ok) return topic;
-    const data = await res.json();
-    const out = String(data.choices?.[0]?.message?.content ?? '').trim().replace(/^["']|["']$/g, '');
-    return out || topic;
-  } catch {
-    return topic;
+/** Hashtags tan amplios que no aportan alcance útil: se descartan siempre. */
+const BANNED = new Set([
+  '#love', '#instagood', '#photooftheday', '#follow', '#followme', '#like4like',
+  '#viral', '#fyp', '#parati', '#trending', '#instadaily', '#picoftheday',
+  '#marketing', '#contenido', '#redessociales', '#socialmedia', '#post', '#smartpost',
+]);
+
+export async function suggestHashtags({ content, network, sector, brand, postType, exclude = [] }) {
+  const net = NET_LABEL[network] ?? 'redes sociales';
+  // Instagram premia la cantidad y el nicho; en Facebook 2-5 es lo recomendado.
+  const max = network === 'facebook' ? 5 : 25;
+  const min = network === 'facebook' ? 3 : 12;
+
+  if (!hasGemini() && !hasGroq()) {
+    return { hashtags: hashtagsFromContent({ content, sector, max, exclude }) };
   }
+
+  const system =
+    'Eres estratega de social media. Devuelves SIEMPRE JSON válido con una lista de hashtags. ' +
+    'Cada hashtag debe poder justificarse con una palabra, entidad, lugar o concepto CONCRETO ' +
+    'presente en el contenido o en el sector de la marca.';
+
+  const user = [
+    `Genera entre ${min} y ${max} hashtags para una publicación de ${net}.`,
+    postType ? `Formato de la publicación: ${postType}.` : '',
+    sector ? `Sector o nicho de la marca: ${sector}.` : '',
+    brand ? `Marca: ${brand}.` : '',
+    `Contenido de la publicación: """${String(content).slice(0, 1500)}"""`,
+    '',
+    'Reparto obligatorio: ~30% muy específicos (long tail, poco competidos),',
+    '~50% de tamaño medio propios del sector, ~20% amplios.',
+    `PROHIBIDO devolver genéricos vacíos como: ${[...BANNED].slice(0, 8).join(' ')}.`,
+    exclude.length ? `No repitas estos (ya están puestos): ${exclude.join(' ')}.` : '',
+    'Escribe los hashtags en el MISMO idioma del contenido.',
+    'Devuelve JSON: {"hashtags": ["#uno", "#dos"]}',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  let raw = [];
+  try {
+    const parsed = hasGemini()
+      ? await geminiJson({ system, user, temperature: 0.7 })
+      : await groqJson(system, user);
+    raw = Array.isArray(parsed.hashtags) ? parsed.hashtags : [];
+  } catch (err) {
+    console.error('[brain] hashtags:', err.message);
+    return { hashtags: hashtagsFromContent({ content, sector, max, exclude }) };
+  }
+
+  const excludeSet = new Set(exclude.map((h) => h.toLowerCase()));
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    const tag = normalizeTag(item);
+    if (!tag || tag.length < 4) continue;
+    const key = tag.toLowerCase();
+    if (BANNED.has(key) || excludeSet.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    out.push(tag);
+    if (out.length >= max) break;
+  }
+
+  // Si el modelo se quedó corto, completamos desde el propio contenido.
+  if (out.length < min) {
+    for (const tag of hashtagsFromContent({ content, sector, max, exclude })) {
+      const key = tag.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(tag);
+      if (out.length >= max) break;
+    }
+  }
+  return { hashtags: out };
 }
 
-/** Genera la URL de una imagen con Pollinations (gratis). La imagen se crea al abrir la URL. */
-export async function generateImage({ prompt }) {
-  const enhanced = await enhanceImagePrompt(prompt);
-  const finalPrompt = `${enhanced}, high quality, professional photography, social media post`;
-  const seed = Math.floor(Math.random() * 1_000_000);
-  const imageUrl =
-    `https://image.pollinations.ai/prompt/${encodeURIComponent(finalPrompt)}` +
-    `?width=1024&height=1024&nologo=true&model=flux&seed=${seed}`;
-  return { imageUrl, prompt: enhanced };
+function normalizeTag(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  const body = raw.replace(/^#+/, '').replace(/[^\p{L}\p{N}_]/gu, '');
+  return body ? `#${body}` : '';
+}
+
+/**
+ * Respaldo SIN IA: hashtags derivados del propio contenido (palabras más
+ * frecuentes) y del sector. Mucho mejor que una lista fija.
+ */
+function hashtagsFromContent({ content, sector, max, exclude = [] }) {
+  const STOP = new Set([
+    'para', 'con', 'como', 'este', 'esta', 'esto', 'desde', 'sobre', 'porque', 'pero', 'todo',
+    'toda', 'más', 'mas', 'muy', 'que', 'los', 'las', 'una', 'unos', 'unas', 'del', 'por',
+    'the', 'and', 'your', 'you', 'for', 'with', 'this', 'that', 'from', 'have',
+  ]);
+  const text = String(content ?? '');
+  const already = new Set((text.match(/#[\p{L}\p{N}_]+/gu) ?? []).map((h) => h.toLowerCase()));
+  for (const h of exclude) already.add(h.toLowerCase());
+
+  const freq = new Map();
+  for (const w of text.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? []) {
+    if (STOP.has(w)) continue;
+    freq.set(w, (freq.get(w) ?? 0) + 1);
+  }
+
+  const out = [];
+  const push = (tag) => {
+    const key = tag.toLowerCase();
+    if (!tag || BANNED.has(key) || already.has(key) || out.includes(tag)) return;
+    out.push(tag);
+  };
+
+  if (sector) {
+    push(normalizeTag(sector.replace(/\s+/g, '')));
+    for (const w of sector.toLowerCase().split(/\s+/)) if (w.length > 3) push(normalizeTag(w));
+  }
+  for (const [word] of [...freq.entries()].sort((a, b) => b[1] - a[1])) {
+    push(normalizeTag(word));
+    if (out.length >= max) break;
+  }
+  return out.slice(0, max);
+}
+
+/* ========================================================================== */
+/*  IMAGEN                                                                    */
+/* ========================================================================== */
+
+/** Modificadores de estilo (en inglés: los modelos de imagen obedecen mejor). */
+const STYLE = {
+  photo: 'realistic professional photograph, natural lighting, shallow depth of field, high detail',
+  illustration: 'clean modern vector illustration, flat design, bold vibrant colors',
+  '3d': '3D render, soft studio lighting, subtle reflections, high detail',
+  minimal: 'minimalist composition, generous negative space, simple and elegant',
+};
+
+/** ¿El usuario ya describió un estilo? Entonces no le imponemos otro encima. */
+function userPickedStyle(prompt) {
+  return /\b(foto|fotograf|ilustraci|dibujo|render|3d|minimalista|acuarela|anime|pixel|caricatura|photo|illustration|drawing|painting|sketch|watercolor|cartoon)/i.test(
+    prompt,
+  );
+}
+
+/**
+ * Traduce y enriquece la idea del usuario a un prompt de imagen EN INGLÉS.
+ *
+ * IMPORTANTE: usa una instrucción DEDICADA de traducción, nunca el redactor de
+ * publicaciones — así el prompt no se contamina con texto de copy ni emojis.
+ */
+export async function translateImagePrompt({ prompt, style }) {
+  const original = String(prompt ?? '').trim();
+  if (original.length < 2) return original;
+
+  let subject = original;
+  if (hasGemini() || hasGroq()) {
+    const system =
+      'You translate a short idea (usually in Spanish) into ONE vivid ENGLISH prompt for an ' +
+      'AI image generator. Describe the subject, the scene, the composition and the lighting. ' +
+      'Never add text, letters, logos or watermarks to the description. ' +
+      'Reply with the prompt ONLY: one line, no quotes, no explanations, no markdown.';
+    const user = `Idea: "${original}"\nWrite the English image prompt.`;
+    try {
+      const raw = hasGemini()
+        ? await geminiText({ system, user, temperature: 0.6 })
+        : await groqText(system, user);
+      const line = raw.split('\n').map((s) => s.trim()).filter(Boolean)[0] ?? '';
+      const cleaned = line.replace(/^["'`*\-\s]+|["'`*\s]+$/g, '').trim();
+      // Descarta respuestas que claramente no son un prompt (emojis, hashtags, listas).
+      const looksBad = /[#\p{Extended_Pictographic}]/u.test(cleaned) || cleaned.split(/\s+/).length > 60;
+      if (cleaned.length >= 5 && !looksBad) subject = cleaned;
+    } catch (err) {
+      console.error('[brain] translateImagePrompt:', err.message);
+    }
+  }
+
+  const parts = [subject];
+  if (!userPickedStyle(original)) parts.push(STYLE[style] ?? STYLE.photo);
+  parts.push('high quality, sharp focus, no text, no watermark');
+  return parts.join(', ');
+}
+
+/**
+ * Genera UNA imagen.
+ *
+ * · Con Gemini → devuelve `imageBase64` + `mimeType` (SmartPost la sube a R2).
+ * · Sin Gemini → devuelve `imageUrl` de Pollinations (respaldo gratuito).
+ *
+ * `prompt` ya debe venir traducido (o se traduce aquí si `translate` es true).
+ */
+export async function generateImage({ prompt, aspect, style, seed, translate = false }) {
+  const finalPrompt = translate ? await translateImagePrompt({ prompt, style }) : String(prompt);
+
+  if (hasGemini()) {
+    const { imageBase64, mimeType } = await geminiImage({ prompt: finalPrompt, aspect });
+    return { imageBase64, mimeType, prompt: finalPrompt };
+  }
+
+  const size = { portrait: [1024, 1280], story: [1024, 1820], landscape: [1280, 1024] }[aspect] ?? [1024, 1024];
+  const s = seed ?? Math.floor(Math.random() * 1_000_000);
+  return {
+    imageUrl:
+      `https://image.pollinations.ai/prompt/${encodeURIComponent(finalPrompt)}` +
+      `?width=${size[0]}&height=${size[1]}&nologo=true&model=flux&enhance=true&seed=${s}`,
+    prompt: finalPrompt,
+  };
+}
+
+async function groqText(system, user) {
+  const res = await fetch(GROQ_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ],
+      temperature: 0.6,
+    }),
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!res.ok) throw new Error(`Groq HTTP ${res.status}`);
+  const data = await res.json();
+  return String(data.choices?.[0]?.message?.content ?? '').trim();
+}
+
+/* ========================================================================== */
+/*  AGENTE (chat que ejecuta acciones)                                        */
+/* ========================================================================== */
+
+/**
+ * Interpreta el mensaje del usuario y decide si hay que ejecutar una acción.
+ * Contrato documentado en docs/AGENTE-IA.md del repo principal.
+ */
+export async function runAgent({ message, history = [], tools = [] }) {
+  if (!hasGemini() && !hasGroq()) {
+    return { reply: 'El asistente todavía no está configurado. Avísale al administrador.' };
+  }
+
+  const system = [
+    'Eres el asistente de SmartPost, una app para programar publicaciones en Facebook e Instagram.',
+    'Respondes en español, breve y directo.',
+    'Si el usuario quiere EJECUTAR una tarea, devuelve la acción correspondiente.',
+    'Herramientas disponibles:',
+    JSON.stringify(tools),
+    '',
+    'Responde SIEMPRE con JSON válido:',
+    '{"reply": "texto corto para el usuario", "action": {"type": "...", ...} }',
+    'Omite "action" si el usuario solo conversa o pide algo fuera de alcance.',
+    'En create_post redactas tú el "content". La zona horaria del negocio es Colombia (-05:00)',
+    'y "scheduledAt" va en ISO 8601 con zona horaria.',
+  ].join('\n');
+
+  const conversation = history
+    .slice(-10)
+    .map((m) => `${m.role === 'user' ? 'Usuario' : 'Asistente'}: ${m.content}`)
+    .join('\n');
+  const user = `${conversation ? conversation + '\n' : ''}Usuario: ${message}`;
+
+  try {
+    const parsed = hasGemini()
+      ? await geminiJson({ system, user, temperature: 0.4 })
+      : await groqJson(system, user);
+    const reply = String(parsed.reply ?? '').trim() || 'Listo.';
+    const action = parsed.action && typeof parsed.action === 'object' ? parsed.action : undefined;
+    return action ? { reply, action } : { reply };
+  } catch (err) {
+    console.error('[brain] agent:', err.message);
+    return { reply: 'No pude procesar eso ahora mismo. Inténtalo otra vez.' };
+  }
 }
