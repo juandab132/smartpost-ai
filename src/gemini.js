@@ -265,15 +265,27 @@ export async function geminiImage({ prompt, aspect }) {
    *
    * La generación de imagen es más lenta que el texto: damos más margen.
    */
+  /**
+   * DOS intentos, no tres, y 70 s cada uno.
+   *
+   * ⚠️ Los tiempos de espera tienen que estar ESCALONADOS de dentro hacia
+   * fuera, o el de fuera corta mientras el de dentro sigue trabajando —y
+   * cobrando—. Medido en real: una imagen tarda ~50 s. La cadena queda así:
+   *
+   *   Gemini 70 s × 2 intentos ≈ 141 s  <  backend 150 s  <  navegador 170 s
+   *
+   * Con tres intentos de 90 s el peor caso eran 270 s: el backend cortaba a los
+   * 95 s, el usuario no veía nada y el cupo se le gastaba igual.
+   */
   let data = null;
-  for (let intento = 1; intento <= 3; intento++) {
+  for (let intento = 1; intento <= 2; intento++) {
     try {
-      data = await callGemini(IMAGE_MODEL, body, 90_000);
+      data = await callGemini(IMAGE_MODEL, body, 70_000);
       break;
     } catch (err) {
-      if (!err.transient || intento === 3) throw err;
-      console.warn(`[gemini] imagen: ${IMAGE_MODEL} saturado (${err.status}); reintento ${intento}/3…`);
-      await sleep(intento * 1200);
+      if (!err.transient || intento === 2) throw err;
+      console.warn(`[gemini] imagen: ${IMAGE_MODEL} saturado (${err.status}); reintento 2/2…`);
+      await sleep(1200);
     }
   }
 

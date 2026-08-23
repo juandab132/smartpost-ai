@@ -14,3 +14,6 @@ probar-cuerpo-real.ps1
 probar-groq.ps1
 _t_groq.json
 probar-respaldo-groq.ps1
+_t_lite.json
+_t_img.json
+probar-lite.ps1
