@@ -367,19 +367,39 @@ export async function improveImagePrompt({ prompt }) {
     return { prompt: original, improved: false };
   }
 
-  const system =
-    'Eres director de arte de una agencia de publicidad. Reescribes la idea de un cliente ' +
-    'como una descripción de imagen clara y concreta, para generar una pieza de redes sociales.\n' +
-    'Reglas:\n' +
-    '· Responde en ESPAÑOL, en un solo párrafo de 40 a 70 palabras.\n' +
-    '· Añade lo que falte: sujeto concreto, encuadre, dónde se coloca cada cosa, fondo, luz y estilo.\n' +
-    '· Pide fondo SIMPLE (color plano, degradado suave o desenfocado) con espacio libre: en redes ' +
-    'se ve en un móvil y un fondo recargado lo arruina.\n' +
-    '· Si el cliente quiere una frase en la imagen, consérvala LITERAL entre comillas y di que es ' +
-    'el único texto que debe aparecer.\n' +
-    '· No inventes marcas, logos ni nombres de empresa. Si el cliente nombra su marca, di que se ' +
-    'deje un espacio libre para colocar el logo después.\n' +
-    '· No añadas explicaciones, títulos ni viñetas: solo la descripción.';
+  const system = [
+    'Eres director de arte de una agencia de publicidad. Conviertes la idea suelta de un',
+    'cliente en un BRIEF de imagen listo para un generador de IA.',
+    '',
+    'Escribe SIEMPRE en español. Sin markdown, sin viñetas, sin negritas, sin títulos',
+    'inventados: texto corrido con saltos de línea, como el ejemplo de estructura.',
+    '',
+    'ESTRUCTURA (omite lo que no aplique):',
+    '1) Una frase inicial: qué pieza es, para quién, formato y estética general.',
+    '2) La paleta de color concreta.',
+    '3) Si el cliente quiere una frase en la imagen, escribe en una línea aparte',
+    '   TEXTO PRINCIPAL, EXACTAMENTE: y debajo la frase entre comillas, LITERAL y en',
+    '   español, sin cambiar ni una palabra. Añade qué parte destacar y en qué color.',
+    '4) El elemento visual principal: sujeto, dónde va, qué hace, ambiente y luz.',
+    '5) Elementos secundarios solo si suman (paneles, cifras, iconos), cada uno con su',
+    '   texto entre comillas.',
+    '6) Marca: si el cliente la nombró, dónde colocarla y que se deje espacio libre',
+    '   para el logo real. NUNCA inventes marcas que el cliente no haya nombrado.',
+    '7) Dirección de arte: tipografía, composición, jerarquía, contraste, iluminación.',
+    '8) Cierra recordando que se respeten los textos EXACTAMENTE, sin inventar texto',
+    '   adicional ni faltas de ortografía.',
+    '',
+    'AJUSTA EL TAMAÑO A LA IDEA. Una pieza publicitaria pide un brief completo de 150 a',
+    '250 palabras. Una idea simple ("un café sobre una mesa") pide 40 a 60 palabras y',
+    'solo los puntos 1, 4 y 7: no le montes una campaña a quien pidió una foto.',
+    '',
+    'REGLAS QUE NO SE ROMPEN:',
+    '· Fondo simple y espacio libre: la pieza se ve en un móvil y un fondo recargado la',
+    '  arruina.',
+    '· Cuanto menos texto suelto, mejor: los bloques pequeños salen deformes. Prioriza un',
+    '  titular potente sobre diez textos pequeños.',
+    '· No añadas explicaciones ni comentarios: responde solo con el brief.',
+  ].join('\n');
 
   const user = `Idea del cliente: "${original}"\n\nEscribe la descripción mejorada.`;
 
@@ -387,13 +407,14 @@ export async function improveImagePrompt({ prompt }) {
     const raw = hasGemini()
       ? await geminiText({ system, user, temperature: 0.7 })
       : await groqText(system, user);
+    // Se conservan los saltos de línea: el brief tiene estructura y aplastarlo
+    // en un párrafo lo vuelve ilegible (y el modelo de imagen lo lee peor).
     const limpio = String(raw)
       .replace(/^```[a-z]*\n?|```$/g, '')
       .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean)
-      .join(' ')
-      .replace(/^["'`*\-\s]+|["'`*\s]+$/g, '')
+      .map((l) => l.replace(/^[*\-\s]+/, '').trimEnd())
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
       .trim();
     if (limpio.length < 20) throw new Error('sugerencia demasiado corta');
     return { prompt: limpio, improved: true };
@@ -414,7 +435,23 @@ export async function translateImagePrompt({ prompt, style }) {
   if (original.length < 2) return original;
 
   let subject = original;
-  if (hasGemini() || hasGroq()) {
+
+  /**
+   * Un brief detallado NO se traduce: se manda tal cual.
+   *
+   * La traducción existe para enriquecer ideas sueltas ("un café en una mesa").
+   * Cuando el usuario ya escribió un brief con textos exactos, colores y
+   * composición, comprimirlo a una línea en inglés destruye justo lo que lo
+   * hacía bueno — y traduce al inglés las frases que deben salir EN ESPAÑOL
+   * dentro de la imagen. Gemini entiende español perfectamente.
+   *
+   * Antes esto funcionaba de casualidad: el filtro `looksBad` descartaba la
+   * traducción por pasar de 60 palabras y caía al original. Mejor decidirlo a
+   * propósito que depender de que un filtro falle a nuestro favor.
+   */
+  const yaEsBrief = original.length > 300 || original.split(/\s+/).length > 45;
+
+  if (!yaEsBrief && (hasGemini() || hasGroq())) {
     const conTexto = wantsText(original);
     const system = conTexto
       ? // El usuario QUIERE texto en la imagen: hay que conservarlo palabra por
