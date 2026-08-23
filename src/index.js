@@ -5,6 +5,7 @@ import {
   engineInfo,
   generateImage,
   generatePost,
+  improveImagePrompt,
   runAgent,
   suggestHashtags,
   translateImagePrompt,
@@ -111,6 +112,21 @@ app.post(
       // Si el backend ya tradujo el prompt, no lo volvemos a traducir.
       translate: req.body?.translate === true,
     });
+  }),
+);
+
+/**
+ * POST /improve-prompt
+ * Devuelve la idea del usuario reescrita como descripción de imagen, EN ESPAÑOL,
+ * para enseñársela antes de gastar una imagen del cupo.
+ */
+app.post(
+  '/improve-prompt',
+  handler('improve-prompt', (req) => {
+    const prompt = String(req.body?.prompt ?? '').trim();
+    if (!prompt) throw new Error('Falta el campo "prompt"');
+    console.log(`\u2728 /improve-prompt \u2014 "${prompt.slice(0, 60)}"`);
+    return improveImagePrompt({ prompt });
   }),
 );
 

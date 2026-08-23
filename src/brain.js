@@ -331,6 +331,65 @@ function userPickedStyle(prompt) {
 }
 
 /**
+ * Reescribe la idea del usuario en una descripción MEJOR, en su idioma.
+ *
+ * No es lo mismo que `translateImagePrompt`: aquélla produce el prompt técnico
+ * en inglés que se le manda al modelo y el usuario nunca ve. Ésta devuelve una
+ * descripción en ESPAÑOL, para enseñársela y que la lea, la edite o la
+ * descarte antes de gastar una imagen de su cupo.
+ *
+ * La diferencia entre una imagen mediocre y una publicable casi siempre está
+ * en el prompt, y el usuario no tiene por qué saber escribirlo: pide "un
+ * anuncio para mi agencia" y le sale una oficina genérica y recargada. Esto
+ * pone lo que le falta —encuadre, fondo, luz, dónde va el texto— sin que
+ * tenga que aprender a hablarle a un modelo de imagen.
+ */
+export async function improveImagePrompt({ prompt }) {
+  const original = String(prompt ?? '').trim();
+  if (original.length < 3) throw new Error('Escribe primero una idea para la imagen');
+
+  if (!hasGemini() && !hasGroq()) {
+    // Sin modelo no inventamos: devolvemos la idea tal cual y avisamos.
+    return { prompt: original, improved: false };
+  }
+
+  const system =
+    'Eres director de arte de una agencia de publicidad. Reescribes la idea de un cliente ' +
+    'como una descripción de imagen clara y concreta, para generar una pieza de redes sociales.\n' +
+    'Reglas:\n' +
+    '· Responde en ESPAÑOL, en un solo párrafo de 40 a 70 palabras.\n' +
+    '· Añade lo que falte: sujeto concreto, encuadre, dónde se coloca cada cosa, fondo, luz y estilo.\n' +
+    '· Pide fondo SIMPLE (color plano, degradado suave o desenfocado) con espacio libre: en redes ' +
+    'se ve en un móvil y un fondo recargado lo arruina.\n' +
+    '· Si el cliente quiere una frase en la imagen, consérvala LITERAL entre comillas y di que es ' +
+    'el único texto que debe aparecer.\n' +
+    '· No inventes marcas, logos ni nombres de empresa. Si el cliente nombra su marca, di que se ' +
+    'deje un espacio libre para colocar el logo después.\n' +
+    '· No añadas explicaciones, títulos ni viñetas: solo la descripción.';
+
+  const user = `Idea del cliente: "${original}"\n\nEscribe la descripción mejorada.`;
+
+  try {
+    const raw = hasGemini()
+      ? await geminiText({ system, user, temperature: 0.7 })
+      : await groqText(system, user);
+    const limpio = String(raw)
+      .replace(/^```[a-z]*\n?|```$/g, '')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .join(' ')
+      .replace(/^["'`*\-\s]+|["'`*\s]+$/g, '')
+      .trim();
+    if (limpio.length < 20) throw new Error('sugerencia demasiado corta');
+    return { prompt: limpio, improved: true };
+  } catch (err) {
+    console.error('[brain] improveImagePrompt:', err.message);
+    return { prompt: original, improved: false };
+  }
+}
+
+/**
  * Traduce y enriquece la idea del usuario a un prompt de imagen EN INGLÉS.
  *
  * IMPORTANTE: usa una instrucción DEDICADA de traducción, nunca el redactor de
@@ -346,12 +405,23 @@ export async function translateImagePrompt({ prompt, style }) {
     const system = conTexto
       ? // El usuario QUIERE texto en la imagen: hay que conservarlo palabra por
         // palabra y en su idioma, o el modelo lo traduce o se lo inventa.
+        //
+        // ⚠️ Y hay que acotarlo a ESE texto y nada más. Al permitir texto sin
+        // más, el modelo lo repartía por toda la escena —carteles, la pantalla
+        // del portátil, una libreta— y todo eso sale deforme y con faltas: es
+        // el artefacto más reconocible de una imagen generada. Un anuncio con
+        // letras inventadas de fondo no se puede publicar.
         'You translate a short idea (usually in Spanish) into ONE vivid ENGLISH prompt for an ' +
         'AI image generator, for a social media advertisement. ' +
-        'The user WANTS text rendered inside the image: keep that exact wording VERBATIM and in ' +
-        'its ORIGINAL language (do not translate the phrase itself), wrapped in double quotes. ' +
-        'Describe bold, clean, legible typography integrated into the layout, with clear ' +
-        'contrast and room for the text. Describe the scene, composition and lighting too. ' +
+        'The user WANTS one headline rendered inside the image: keep that exact wording ' +
+        'VERBATIM and in its ORIGINAL language (never translate the phrase itself), wrapped in ' +
+        'double quotes. ' +
+        'State clearly that this headline is the ONLY text anywhere in the image, and that there ' +
+        'must be no other lettering of any kind: no signage, no logos, no screen or monitor text, ' +
+        'no handwriting, no notebooks with writing, no labels, no captions. ' +
+        'Compose for advertising: one clear subject, a simple uncluttered background with shallow ' +
+        'depth of field, and generous empty space where the headline sits so it stays readable. ' +
+        'Describe the scene, the composition and the lighting. ' +
         'Reply with the prompt ONLY: one line, no explanations, no markdown.'
       : 'You translate a short idea (usually in Spanish) into ONE vivid ENGLISH prompt for an ' +
         'AI image generator. Describe the subject, the scene, the composition and the lighting. ' +
@@ -382,7 +452,9 @@ export async function translateImagePrompt({ prompt, style }) {
   // usuario quiere un titular es contradecirle en su propia petición.
   parts.push(
     wantsText(original)
-      ? 'high quality, sharp focus, legible well-spelled typography, no watermark'
+      ? 'high quality, sharp focus, bold legible correctly-spelled headline typography, ' +
+        'clean uncluttered background with negative space behind the headline, ' +
+        'no other text anywhere, no signage, no screen text, no handwriting, no watermark'
       : 'high quality, sharp focus, no text, no watermark',
   );
   return parts.join(', ');
