@@ -300,6 +300,20 @@ const STYLE = {
   illustration: 'clean modern vector illustration, flat design, bold vibrant colors',
   '3d': '3D render, soft studio lighting, subtle reflections, high detail',
   minimal: 'minimalist composition, generous negative space, simple and elegant',
+  /**
+   * Pieza de agencia: el formato que de verdad se publica en redes en
+   * Latinoamérica. NO es una foto — es diseño gráfico: fondo plano, titular
+   * grande por capas, un mockup de móvil o portátil, iconos de plataformas y
+   * bloques de color de marca.
+   *
+   * Los otros cuatro estilos daban siempre una fotografía, y una foto de
+   * archivo no se parece en nada a lo que publica una agencia.
+   */
+  promo: 'flat graphic design poster for social media, professional agency layout, ' +
+    'solid or subtle gradient background, bold layered typography with clear hierarchy, ' +
+    'geometric color blocks, smartphone mockup showing a simple growth chart, ' +
+    'small social platform icon badges, generous margins, crisp vector edges, ' +
+    'print-quality marketing graphic, absolutely not a photograph',
 };
 
 /**
