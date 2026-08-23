@@ -302,6 +302,27 @@ const STYLE = {
   minimal: 'minimalist composition, generous negative space, simple and elegant',
 };
 
+/**
+ * ¿El usuario pide TEXTO dentro de la imagen?
+ *
+ * ⚠️ Esto importa mucho en una herramienta de marketing: media publicidad es
+ * una imagen con una frase encima. Y el código hacía justo lo contrario —le
+ * decía al traductor "never add text" y remataba cada prompt con "no text"—,
+ * así que si pedías «una pieza que diga "estás invirtiendo en publicidad"»,
+ * el sistema borraba activamente lo único que habías pedido.
+ *
+ * Nano Banana 2 escribe texto bastante bien, así que no hay razón para
+ * prohibirlo: solo hay que dejar de estorbar cuando el usuario lo pide.
+ */
+function wantsText(prompt) {
+  const p = String(prompt ?? '');
+  const pide =
+    /\b(que\s+diga|que\s+ponga|que\s+lea|con\s+el\s+texto|el\s+texto|texto\s+que|titular|t[ií]tulo|eslogan|slogan|frase|letras|palabras|that\s+says|with\s+the\s+text|caption)\b/i;
+  // También cuenta una frase entrecomillada de cierta longitud.
+  const entrecomillado = /["“”'‘’][^"“”'‘’]{5,}["“”'‘’]/;
+  return pide.test(p) || entrecomillado.test(p);
+}
+
 /** ¿El usuario ya describió un estilo? Entonces no le imponemos otro encima. */
 function userPickedStyle(prompt) {
   return /\b(foto|fotograf|ilustraci|dibujo|render|3d|minimalista|acuarela|anime|pixel|caricatura|photo|illustration|drawing|painting|sketch|watercolor|cartoon)/i.test(
@@ -321,18 +342,32 @@ export async function translateImagePrompt({ prompt, style }) {
 
   let subject = original;
   if (hasGemini() || hasGroq()) {
-    const system =
-      'You translate a short idea (usually in Spanish) into ONE vivid ENGLISH prompt for an ' +
-      'AI image generator. Describe the subject, the scene, the composition and the lighting. ' +
-      'Never add text, letters, logos or watermarks to the description. ' +
-      'Reply with the prompt ONLY: one line, no quotes, no explanations, no markdown.';
+    const conTexto = wantsText(original);
+    const system = conTexto
+      ? // El usuario QUIERE texto en la imagen: hay que conservarlo palabra por
+        // palabra y en su idioma, o el modelo lo traduce o se lo inventa.
+        'You translate a short idea (usually in Spanish) into ONE vivid ENGLISH prompt for an ' +
+        'AI image generator, for a social media advertisement. ' +
+        'The user WANTS text rendered inside the image: keep that exact wording VERBATIM and in ' +
+        'its ORIGINAL language (do not translate the phrase itself), wrapped in double quotes. ' +
+        'Describe bold, clean, legible typography integrated into the layout, with clear ' +
+        'contrast and room for the text. Describe the scene, composition and lighting too. ' +
+        'Reply with the prompt ONLY: one line, no explanations, no markdown.'
+      : 'You translate a short idea (usually in Spanish) into ONE vivid ENGLISH prompt for an ' +
+        'AI image generator. Describe the subject, the scene, the composition and the lighting. ' +
+        'Never add text, letters, logos or watermarks to the description. ' +
+        'Reply with the prompt ONLY: one line, no quotes, no explanations, no markdown.';
     const user = `Idea: "${original}"\nWrite the English image prompt.`;
     try {
       const raw = hasGemini()
         ? await geminiText({ system, user, temperature: 0.6 })
         : await groqText(system, user);
       const line = raw.split('\n').map((s) => s.trim()).filter(Boolean)[0] ?? '';
-      const cleaned = line.replace(/^["'`*\-\s]+|["'`*\s]+$/g, '').trim();
+      // Con texto pedido, NO se recortan las comillas: son las que delimitan la
+      // frase que debe aparecer en la imagen.
+      const cleaned = conTexto
+        ? line.replace(/^[`*\-\s]+|[`*\s]+$/g, '').trim()
+        : line.replace(/^["'`*\-\s]+|["'`*\s]+$/g, '').trim();
       // Descarta respuestas que claramente no son un prompt (emojis, hashtags, listas).
       const looksBad = /[#\p{Extended_Pictographic}]/u.test(cleaned) || cleaned.split(/\s+/).length > 60;
       if (cleaned.length >= 5 && !looksBad) subject = cleaned;
@@ -343,7 +378,13 @@ export async function translateImagePrompt({ prompt, style }) {
 
   const parts = [subject];
   if (!userPickedStyle(original)) parts.push(STYLE[style] ?? STYLE.photo);
-  parts.push('high quality, sharp focus, no text, no watermark');
+  // El remate cambia según lo que haya pedido: pedir "no text" cuando el
+  // usuario quiere un titular es contradecirle en su propia petición.
+  parts.push(
+    wantsText(original)
+      ? 'high quality, sharp focus, legible well-spelled typography, no watermark'
+      : 'high quality, sharp focus, no text, no watermark',
+  );
   return parts.join(', ');
 }
 
