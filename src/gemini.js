@@ -27,22 +27,57 @@ function withTimeout(ms) {
   return AbortSignal.timeout(ms);
 }
 
-async function callGemini(model, body, timeoutMs) {
-  const res = await fetch(`${API_BASE}/${model}:generateContent`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': process.env.GEMINI_API_KEY,
-    },
-    body: JSON.stringify(body),
-    signal: withTimeout(timeoutMs),
-  });
+/**
+ * Google tiene DOS formatos de clave y no se autentican igual:
+ *
+ *   · `AIza…` — clave clásica, va en la cabecera `x-goog-api-key`.
+ *   · `AQ.…`  — "Authentication Key", el formato nuevo de AI Studio. Con la
+ *     cabecera clásica varias cuentas reciben 401 ACCESS_TOKEN_TYPE_UNSUPPORTED;
+ *     se comporta como un token y funciona con `Authorization: Bearer`.
+ *
+ * En vez de obligar a elegir, probamos el orden más probable según el prefijo y,
+ * si el fallo es de autenticación, reintentamos con el otro. El modo que
+ * funciona se recuerda para no gastar dos peticiones cada vez.
+ */
+function authHeaderVariants() {
+  const key = process.env.GEMINI_API_KEY;
+  const bearer = { Authorization: `Bearer ${key}` };
+  const apiKey = { 'x-goog-api-key': key };
+  // Las claves nuevas (AQ.) suelen querer Bearer; las clásicas, x-goog-api-key.
+  return key?.startsWith('AQ.') ? [bearer, apiKey] : [apiKey, bearer];
+}
 
-  if (!res.ok) {
+/** Modo de autenticación que ya sabemos que funciona (se fija tras el 1er éxito). */
+let workingAuth = null;
+
+async function callGemini(model, body, timeoutMs) {
+  const variants = workingAuth ? [workingAuth] : authHeaderVariants();
+  let lastError = null;
+
+  for (const auth of variants) {
+    const res = await fetch(`${API_BASE}/${model}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...auth },
+      body: JSON.stringify(body),
+      signal: withTimeout(timeoutMs),
+    });
+
+    if (res.ok) {
+      workingAuth = auth; // recordamos el que sirvió
+      return res.json();
+    }
+
     const detail = await res.text().catch(() => '');
-    throw new Error(`Gemini HTTP ${res.status} (${model}): ${detail.slice(0, 300)}`);
+    lastError = new Error(`Gemini HTTP ${res.status} (${model}): ${detail.slice(0, 300)}`);
+
+    // Solo tiene sentido reintentar si el problema es de credencial.
+    if (res.status !== 401 && res.status !== 403) throw lastError;
+    console.warn(
+      `[gemini] auth ${Object.keys(auth)[0]} rechazada (${res.status}); probando la otra…`,
+    );
   }
-  return res.json();
+
+  throw lastError ?? new Error('Gemini no respondió');
 }
 
 /**
