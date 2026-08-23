@@ -2,8 +2,8 @@
  * gemini.js — cliente mínimo de la API de Google Gemini (REST, sin SDK).
  *
  * Dos capacidades:
- *   · texto   → geminiText()   con `GEMINI_TEXT_MODEL`  (por defecto gemini-2.5-flash)
- *   · imagen  → geminiImage()  con `GEMINI_IMAGE_MODEL` (por defecto gemini-2.5-flash-image)
+ *   · texto   → geminiText()   con `GEMINI_TEXT_MODEL`  (por defecto gemini-3.7-flash)
+ *   · imagen  → geminiImage()  con `GEMINI_IMAGE_MODEL` (por defecto gemini-3.1-flash-image)
  *
  * Se usa `fetch` nativo (Node 18+) para no añadir dependencias.
  * La clave viaja en la cabecera `x-goog-api-key`, nunca en la URL.
@@ -14,8 +14,81 @@ const API_BASE =
   process.env.GEMINI_API_BASE?.replace(/\/$/, '') ||
   'https://generativelanguage.googleapis.com/v1beta/models';
 
-export const TEXT_MODEL = process.env.GEMINI_TEXT_MODEL || 'gemini-2.5-flash';
-export const IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL || 'gemini-2.5-flash-image';
+/**
+ * Modelos por defecto.
+ *
+ * ⚠️ Google RETIRA modelos. La familia 2.5 (`gemini-2.5-flash` y el Nano Banana
+ * original `gemini-2.5-flash-image`) devuelve 404 en proyectos creados
+ * recientemente: "no longer available to new users". Y sigue APARECIENDO en el
+ * listado de /v1beta/models, así que ese listado no sirve como prueba: hay que
+ * llamar al modelo de verdad.
+ *
+ * Estos dos están comprobados contra la API real (agosto de 2026):
+ *   · gemini-3.7-flash        → texto, HTTP 200.
+ *   · gemini-3.1-flash-image  → "Nano Banana 2", devuelve la imagen en
+ *                               `inlineData` con este mismo formato de petición.
+ *
+ * Si algún día vuelve a fallar con 404, no hay que tocar código: se cambian las
+ * variables GEMINI_TEXT_MODEL / GEMINI_IMAGE_MODEL. Para texto también sirve el
+ * alias `gemini-flash-latest`, que sigue siempre al último Flash y nunca se
+ * retira, a cambio de que el modelo pueda cambiar debajo sin avisar.
+ */
+export const TEXT_MODEL = process.env.GEMINI_TEXT_MODEL || 'gemini-3.7-flash';
+export const IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL || 'gemini-3.1-flash-image';
+
+/**
+ * Relevos de TEXTO.
+ *
+ * ⚠️ Los modelos recién salidos se saturan: `gemini-3.7-flash` devolvió
+ * 503 "This model is currently experiencing high demand" en pleno uso normal.
+ * No es un error nuestro y no se arregla reintentando el mismo modelo si la
+ * congestión dura minutos.
+ *
+ * Así que si el principal no está disponible, se pasa al siguiente. Todos
+ * comprobados contra la API real. Se puede cambiar la lista sin tocar código
+ * con GEMINI_TEXT_FALLBACKS="modelo1,modelo2".
+ */
+const TEXT_FALLBACKS = (
+  process.env.GEMINI_TEXT_FALLBACKS || 'gemini-3.6-flash,gemini-3.5-flash,gemini-flash-latest'
+)
+  .split(',')
+  .map((m) => m.trim())
+  .filter(Boolean);
+
+/**
+ * Modelos "en reposo": los que acaban de responder que están saturados.
+ *
+ * Sin esto, con el modelo principal congestionado CADA petición malgastaría un
+ * viaje a Google para recibir el mismo 503 antes de pasar al relevo. Se aparta
+ * un minuto y se sigue por el siguiente; pasado ese rato se vuelve a intentar,
+ * porque la saturación es pasajera y no queremos quedarnos en el relevo para
+ * siempre.
+ */
+const COOLDOWN_MS = 60_000;
+const cooldown = new Map();
+
+function enReposo(model) {
+  const hasta = cooldown.get(model);
+  if (!hasta) return false;
+  if (Date.now() >= hasta) {
+    cooldown.delete(model);
+    return false;
+  }
+  return true;
+}
+
+/** Cadena completa de modelos de texto, sin repetidos y sin los que están en reposo. */
+function textModelChain() {
+  const todos = [...new Set([TEXT_MODEL, ...TEXT_FALLBACKS])];
+  const libres = todos.filter((m) => !enReposo(m));
+  // Si TODOS están en reposo, se prueba igual: mejor intentarlo que no responder.
+  return libres.length ? libres : todos;
+}
+
+/** Códigos que significan "ahora no, prueba otra cosa" (no es culpa de la petición). */
+const TRANSIENT = new Set([429, 500, 502, 503, 504]);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** ¿Hay clave de Gemini configurada? */
 export function hasGemini() {
@@ -30,21 +103,23 @@ function withTimeout(ms) {
 /**
  * Google tiene DOS formatos de clave y no se autentican igual:
  *
- *   · `AIza…` — clave clásica, va en la cabecera `x-goog-api-key`.
- *   · `AQ.…`  — "Authentication Key", el formato nuevo de AI Studio. Con la
- *     cabecera clásica varias cuentas reciben 401 ACCESS_TOKEN_TYPE_UNSUPPORTED;
- *     se comporta como un token y funciona con `Authorization: Bearer`.
+ *   · `AIza…` — clave clásica de API.
+ *   · `AQ.…`  — "Authentication Key", el formato nuevo de AI Studio.
  *
- * En vez de obligar a elegir, probamos el orden más probable según el prefijo y,
- * si el fallo es de autenticación, reintentamos con el otro. El modo que
- * funciona se recuerda para no gastar dos peticiones cada vez.
+ * LAS DOS van en la cabecera `x-goog-api-key`. Comprobado contra la API real
+ * con una clave `AQ.`: con `x-goog-api-key` autentica bien, y con
+ * `Authorization: Bearer` devuelve 401 API_KEY_SERVICE_BLOCKED, porque Bearer
+ * espera un token OAuth 2, no una clave de API.
+ *
+ * Se mantiene Bearer como segundo intento por si alguna cuenta se comporta
+ * distinto, pero el orden correcto es este. Solo se reintenta ante un fallo de
+ * credencial (401/403), y el modo que funciona se recuerda.
  */
 function authHeaderVariants() {
   const key = process.env.GEMINI_API_KEY;
-  const bearer = { Authorization: `Bearer ${key}` };
   const apiKey = { 'x-goog-api-key': key };
-  // Las claves nuevas (AQ.) suelen querer Bearer; las clásicas, x-goog-api-key.
-  return key?.startsWith('AQ.') ? [bearer, apiKey] : [apiKey, bearer];
+  const bearer = { Authorization: `Bearer ${key}` };
+  return [apiKey, bearer];
 }
 
 /** Modo de autenticación que ya sabemos que funciona (se fija tras el 1er éxito). */
@@ -69,8 +144,11 @@ async function callGemini(model, body, timeoutMs) {
 
     const detail = await res.text().catch(() => '');
     lastError = new Error(`Gemini HTTP ${res.status} (${model}): ${detail.slice(0, 300)}`);
+    lastError.status = res.status;
+    lastError.transient = TRANSIENT.has(res.status);
 
-    // Solo tiene sentido reintentar si el problema es de credencial.
+    // Solo tiene sentido reintentar con OTRA credencial si el problema es de
+    // credencial. Lo transitorio (saturación) lo gestiona quien nos llama.
     if (res.status !== 401 && res.status !== 403) throw lastError;
     console.warn(
       `[gemini] auth ${Object.keys(auth)[0]} rechazada (${res.status}); probando la otra…`,
@@ -101,11 +179,39 @@ export async function geminiText({ system, user, json = false, temperature = 0.8
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
   };
 
-  const data = await callGemini(TEXT_MODEL, body, 30_000);
-  const parts = data?.candidates?.[0]?.content?.parts ?? [];
-  const text = parts.map((p) => p.text ?? '').join('').trim();
-  if (!text) throw new Error('Gemini devolvió una respuesta de texto vacía');
-  return text;
+  /**
+   * Se recorre la cadena de modelos. Ante un fallo TRANSITORIO (saturación,
+   * 5xx, límite de peticiones) se prueba el siguiente en lugar de rendirse:
+   * antes, un 503 puntual de Google tiraba la petición entera y el usuario
+   * recibía un texto de plantilla creyendo que se lo había escrito la IA.
+   *
+   * Un error que NO es transitorio (petición mal formada, clave inválida) se
+   * lanza tal cual: probar otro modelo daría exactamente el mismo fallo.
+   */
+  const chain = textModelChain();
+  let lastError = null;
+
+  for (let i = 0; i < chain.length; i++) {
+    const model = chain[i];
+    try {
+      const data = await callGemini(model, body, 30_000);
+      const parts = data?.candidates?.[0]?.content?.parts ?? [];
+      const text = parts.map((p) => p.text ?? '').join('').trim();
+      if (!text) throw new Error(`Gemini (${model}) devolvió una respuesta vacía`);
+      if (i > 0) console.warn(`[gemini] texto resuelto con el relevo "${model}"`);
+      return text;
+    } catch (err) {
+      lastError = err;
+      const recuperable = err.transient || err.status === 404;
+      if (!recuperable || i === chain.length - 1) throw err;
+      if (err.transient) cooldown.set(model, Date.now() + COOLDOWN_MS);
+      console.warn(
+        `[gemini] "${model}" no disponible (${err.status ?? '?'}); probando "${chain[i + 1]}"…`,
+      );
+      await sleep(300);
+    }
+  }
+  throw lastError ?? new Error('Gemini no respondió');
 }
 
 /** Igual que geminiText pero parseando el JSON (tolerante a ```json ... ```). */
@@ -151,8 +257,25 @@ export async function geminiImage({ prompt, aspect }) {
     },
   };
 
-  // La generación de imagen es más lenta que el texto: damos más margen.
-  const data = await callGemini(IMAGE_MODEL, body, 90_000);
+  /**
+   * En imagen NO se cambia de modelo: cada uno cuesta un precio distinto y
+   * saltar a "Nano Banana Pro" por una saturación pasajera le encarecería la
+   * factura al dueño sin que nadie lo haya pedido. Se reintenta el mismo, que
+   * es lo que suele bastar: una petición fallida no se cobra.
+   *
+   * La generación de imagen es más lenta que el texto: damos más margen.
+   */
+  let data = null;
+  for (let intento = 1; intento <= 3; intento++) {
+    try {
+      data = await callGemini(IMAGE_MODEL, body, 90_000);
+      break;
+    } catch (err) {
+      if (!err.transient || intento === 3) throw err;
+      console.warn(`[gemini] imagen: ${IMAGE_MODEL} saturado (${err.status}); reintento ${intento}/3…`);
+      await sleep(intento * 1200);
+    }
+  }
 
   const parts = data?.candidates?.[0]?.content?.parts ?? [];
   const image = parts.find((p) => p.inlineData?.data || p.inline_data?.data);

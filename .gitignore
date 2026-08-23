@@ -1,2 +1,16 @@
 node_modules
 .env
+
+# Archivos de prueba local (no forman parte del servicio)
+body.json
+probar-gemini.ps1
+listar-modelos.ps1
+_t_texto.json
+_t_imagen.json
+elegir-modelos.ps1
+listar-modelos.ps1
+_t_real.json
+probar-cuerpo-real.ps1
+probar-groq.ps1
+_t_groq.json
+probar-respaldo-groq.ps1

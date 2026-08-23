@@ -100,7 +100,7 @@ async function groqJson(system, user) {
       Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
     },
     body: JSON.stringify({
-      model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
+      model: process.env.GROQ_MODEL || 'openai/gpt-oss-120b',
       messages: [
         { role: 'system', content: system },
         { role: 'user', content: user },
@@ -110,9 +110,32 @@ async function groqJson(system, user) {
     }),
     signal: AbortSignal.timeout(30_000),
   });
-  if (!res.ok) throw new Error(`Groq HTTP ${res.status}`);
+  if (!res.ok) {
+    // Antes esto solo decía "Groq HTTP 404" y no había forma de saber por qué.
+    // El motivo real (modelo retirado, clave inválida…) viene en el cuerpo.
+    const detalle = await res.text().catch(() => '');
+    throw new Error(`Groq HTTP ${res.status}: ${detalle.slice(0, 250)}`);
+  }
   const data = await res.json();
-  return JSON.parse(data.choices?.[0]?.message?.content ?? '{}');
+  const raw = data.choices?.[0]?.message?.content ?? '{}';
+  /**
+   * Mismo blindaje que en el lado de Gemini.
+   *
+   * Los modelos de razonamiento (`gpt-oss`) devuelven el JSON en `content` y su
+   * razonamiento aparte, así que normalmente viene limpio. Pero si algún día
+   * llega envuelto en ```json, un JSON.parse a secas lanzaría, y el fallo se
+   * tragaría entero: el usuario recibiría una plantilla creyendo que se la
+   * escribió la IA. Se quitan las vallas y, si aún así falla, se rescata el
+   * primer objeto que aparezca.
+   */
+  const limpio = String(raw).replace(/^```[a-z]*\n?|```$/g, '').trim();
+  try {
+    return JSON.parse(limpio);
+  } catch {
+    const m = limpio.match(/\{[\s\S]*\}/);
+    if (m) return JSON.parse(m[0]);
+    throw new Error('Groq no devolvió JSON válido');
+  }
 }
 
 function generateWithTemplate({ prompt, network }) {
