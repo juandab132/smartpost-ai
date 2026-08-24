@@ -165,9 +165,20 @@ async function callGemini(model, body, timeoutMs) {
  * @param {string}  opts.user         Mensaje del usuario.
  * @param {boolean} [opts.json]       true → fuerza respuesta JSON válida.
  * @param {number}  [opts.temperature]
+ * @param {number}  [opts.timeoutMs]  Espera POR MODELO (no total).
+ * @param {number}  [opts.maxRelays]  Cuántos modelos probar como máximo.
+ * @param {number}  [opts.maxTokens]  Tope de salida (acota cuánto puede tardar).
  * @returns {Promise<string>} El texto devuelto por el modelo.
  */
-export async function geminiText({ system, user, json = false, temperature = 0.8 }) {
+export async function geminiText({
+  system,
+  user,
+  json = false,
+  temperature = 0.8,
+  timeoutMs = 30_000,
+  maxRelays,
+  maxTokens,
+}) {
   if (!hasGemini()) throw new Error('GEMINI_API_KEY no configurada');
 
   const body = {
@@ -175,6 +186,7 @@ export async function geminiText({ system, user, json = false, temperature = 0.8
     generationConfig: {
       temperature,
       ...(json ? { responseMimeType: 'application/json' } : {}),
+      ...(maxTokens ? { maxOutputTokens: maxTokens } : {}),
     },
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
   };
@@ -188,13 +200,22 @@ export async function geminiText({ system, user, json = false, temperature = 0.8
    * Un error que NO es transitorio (petición mal formada, clave inválida) se
    * lanza tal cual: probar otro modelo daría exactamente el mismo fallo.
    */
-  const chain = textModelChain();
+  /**
+   * ⚠️ `maxRelays` acota la cadena a propósito.
+   *
+   * Sin tope, la cadena entera son 4 modelos × 30 s = hasta 120 s. Quien nos
+   * llama (el backend de SmartPost) corta mucho antes, así que el usuario veía
+   * "La IA tardó demasiado" mientras aquí seguíamos probando modelos para una
+   * respuesta que ya nadie iba a recoger. Cada llamador fija el tope que cabe
+   * en SU presupuesto de tiempo.
+   */
+  const chain = textModelChain().slice(0, Math.max(1, maxRelays ?? Infinity));
   let lastError = null;
 
   for (let i = 0; i < chain.length; i++) {
     const model = chain[i];
     try {
-      const data = await callGemini(model, body, 30_000);
+      const data = await callGemini(model, body, timeoutMs);
       const parts = data?.candidates?.[0]?.content?.parts ?? [];
       const text = parts.map((p) => p.text ?? '').join('').trim();
       if (!text) throw new Error(`Gemini (${model}) devolvió una respuesta vacía`);
@@ -215,8 +236,23 @@ export async function geminiText({ system, user, json = false, temperature = 0.8
 }
 
 /** Igual que geminiText pero parseando el JSON (tolerante a ```json ... ```). */
-export async function geminiJson({ system, user, temperature = 0.8 }) {
-  const raw = await geminiText({ system, user, json: true, temperature });
+export async function geminiJson({
+  system,
+  user,
+  temperature = 0.8,
+  timeoutMs,
+  maxRelays,
+  maxTokens,
+}) {
+  const raw = await geminiText({
+    system,
+    user,
+    json: true,
+    temperature,
+    timeoutMs,
+    maxRelays,
+    maxTokens,
+  });
   try {
     return JSON.parse(raw);
   } catch {

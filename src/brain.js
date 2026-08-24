@@ -291,7 +291,28 @@ export async function generateIdeas({ topic, type, network, count = 6 }) {
   let parsed;
   try {
     parsed = hasGemini()
-      ? await geminiJson({ system, user, temperature: 0.95 })
+      ? await geminiJson({
+          system,
+          user,
+          temperature: 0.95,
+          /**
+           * Presupuesto de tiempo ACOTADO a propósito.
+           *
+           * Son 6 ideas con su porqué: una respuesta larga, y la cadena de
+           * relevos completa (4 modelos × 30 s) se pasaba de largo del límite
+           * del backend. Resultado: "La IA tardó demasiado" en pantalla
+           * mientras aquí seguía trabajando. Con un relevo y 35 s por modelo,
+           * el peor caso con Gemini son 70 s, y aún cabe el respaldo de Groq.
+           *
+           * `maxTokens` es lo que de verdad lo hace rápido: sin tope el modelo
+           * se extiende y tarda lo que quiera. 1.200 da de sobra para 10 ideas
+           * con nota, sin que el JSON se corte a la mitad (si se cortara,
+           * JSON.parse fallaría y perderíamos la tanda entera).
+           */
+          timeoutMs: 35_000,
+          maxRelays: 2,
+          maxTokens: 1200,
+        })
       : await groqJson(system, user);
   } catch (err) {
     console.error('[brain] generateIdeas:', err.message);
