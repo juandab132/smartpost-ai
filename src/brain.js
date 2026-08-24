@@ -166,6 +166,240 @@ function generateWithTemplate({ prompt, network }) {
 }
 
 /* ========================================================================== */
+/*  TEXTO — ideas de contenido                                                */
+/* ========================================================================== */
+
+/**
+ * Tipos de idea.
+ *
+ * ⚠️ Los `id` están duplicados en el frontend (`src/lib/ideaTypes.ts`). Si se
+ * añade uno, hay que añadirlo en los dos sitios; el backend principal no valida
+ * el tipo contra esta lista a propósito, para que añadir un tipo nuevo no
+ * obligue a desplegar los tres servicios a la vez.
+ *
+ * `pide` es lo que se le manda al modelo: no es una etiqueta bonita, es la
+ * instrucción de qué forma tiene que tener la idea.
+ */
+export const IDEA_TYPES = {
+  reel: {
+    label: 'Reel o video corto',
+    pide: 'un video vertical corto. Empieza con un verbo de grabación: "Graba…", "Filma…", "Muestra en video…".',
+  },
+  foto: {
+    label: 'Foto o carrusel',
+    pide: 'una foto o un carrusel de imágenes. Empieza con "Publica una foto de…", "Fotografía…", "Arma un carrusel con…".',
+  },
+  historia: {
+    label: 'Historia',
+    pide: 'una historia efímera de 24 h, informal y directa. Empieza con "Sube a historias…", "Pregunta en una encuesta…".',
+  },
+  promo: {
+    label: 'Promoción u oferta',
+    pide: 'anunciar una oferta, descuento o novedad con urgencia real. Empieza con "Anuncia…", "Lanza…".',
+  },
+  educativo: {
+    label: 'Tip o educativo',
+    pide: 'enseñar algo útil que la audiencia no sepa. Empieza con "Explica…", "Enseña…", "Desmiente…".',
+  },
+  testimonio: {
+    label: 'Testimonio o reseña',
+    pide: 'la voz de un cliente real. Empieza con "Comparte el testimonio de…", "Graba a un cliente contando…".',
+  },
+  detras: {
+    label: 'Detrás de cámaras',
+    pide: 'mostrar el proceso, el equipo o el día a día del negocio. Empieza con "Muestra cómo…", "Graba el momento en que…".',
+  },
+  fecha: {
+    label: 'Fecha especial',
+    pide: 'aprovechar una fecha del calendario o un momento del año. Empieza con "Aprovecha…", "Prepara para…".',
+  },
+};
+
+/**
+ * Genera IDEAS de contenido, que no es lo mismo que generar una publicación.
+ *
+ * `generatePost` devuelve un copy terminado —emojis, hashtags, llamada a la
+ * acción— porque es lo que necesita el compositor. Se estaba reutilizando aquí
+ * y el resultado era que "nueva idea" y "nueva publicación" daban exactamente
+ * lo mismo: el tester lo dijo tal cual, "yo lo veo igual".
+ *
+ * Una idea es lo que se apunta en una libreta ANTES de escribir nada: un
+ * formato y una acción concreta. "Graba en 15 s cómo se prepara el pan de las
+ * 5am" es una idea. "🍞 ¡Buenos días! En nuestra panadería…" ya es la
+ * publicación, y eso se hace en otra pantalla.
+ *
+ * Contrato: { ideas: [{ type, title, note }], engine }
+ */
+export async function generateIdeas({ topic, type, network, count = 6 }) {
+  const tema = String(topic ?? '').trim();
+  if (tema.length < 2) throw new Error('Escribe sobre qué negocio o tema quieres ideas');
+
+  const n = Math.min(10, Math.max(3, Number(count) || 6));
+  const net = NET_LABEL[network] ?? 'Facebook e Instagram';
+  const elegido = IDEA_TYPES[type];
+  const tipos = Object.keys(IDEA_TYPES);
+
+  if (!hasGemini() && !hasGroq()) {
+    return { ideas: ideasFromTemplate({ tema, type, n }), engine: 'plantillas' };
+  }
+
+  const system = [
+    'Eres estratega de contenido para redes sociales en Latinoamérica.',
+    '',
+    'Tu trabajo NO es escribir publicaciones. Es proponer IDEAS: lo que alguien',
+    'apunta en una libreta antes de grabar o escribir nada. Cada idea es una',
+    'ACCIÓN concreta que el negocio puede ejecutar esta semana.',
+    '',
+    'Cada "title" cumple TODO esto:',
+    '· Empieza con un verbo en imperativo (Graba, Publica, Muestra, Explica, Sube…).',
+    '· Máximo 14 palabras.',
+    '· Es específico del negocio del usuario, no vale para cualquier otro.',
+    '· SIN emojis, SIN hashtags, SIN comillas, SIN signos de admiración.',
+    '· NO es el texto de la publicación: no lleva saludo ni llamada a la acción.',
+    '',
+    'Ejemplos BUENOS (una panadería):',
+    '· Graba en 15 segundos cómo se amasa el pan a las 5am',
+    '· Explica por qué el pan de masa madre dura más días',
+    '',
+    'Ejemplos MALOS (esto es una publicación, no una idea):',
+    '· 🍞 ¡Buenos días! En nuestra panadería horneamos con amor cada mañana…',
+    '· Descubre el sabor auténtico. ¡Te esperamos!',
+    '',
+    'Respondes SIEMPRE con JSON válido, sin texto adicional ni bloques de código.',
+  ].join('\n');
+
+  const user = [
+    `Negocio o tema: """${tema.slice(0, 1500)}"""`,
+    `Red social: ${net}.`,
+    '',
+    elegido
+      ? `TODAS las ideas deben ser del tipo "${type}" (${elegido.label}): ${elegido.pide}`
+      : `Reparte las ideas entre tipos DISTINTOS de esta lista, sin repetir tipo dos veces seguidas: ${tipos.join(', ')}.`,
+    '',
+    `Devuelve ${n} ideas en este JSON EXACTO:`,
+    '{',
+    '  "ideas": [',
+    `    { "type": "${elegido ? type : tipos[0]}", "title": "la idea en imperativo, máximo 14 palabras", "note": "en una línea, por qué funciona o cómo ejecutarla (máximo 18 palabras)" }`,
+    '  ]',
+    '}',
+    `El campo "type" solo puede ser uno de: ${tipos.join(', ')}.`,
+    'Escribe en el MISMO idioma del negocio (normalmente español).',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  let parsed;
+  try {
+    parsed = hasGemini()
+      ? await geminiJson({ system, user, temperature: 0.95 })
+      : await groqJson(system, user);
+  } catch (err) {
+    console.error('[brain] generateIdeas:', err.message);
+    if (hasGemini() && hasGroq()) {
+      try {
+        parsed = await groqJson(system, user);
+      } catch (err2) {
+        console.error('[brain] generateIdeas (Groq):', err2.message);
+        return { ideas: ideasFromTemplate({ tema, type, n }), engine: 'plantillas' };
+      }
+    } else {
+      return { ideas: ideasFromTemplate({ tema, type, n }), engine: 'plantillas' };
+    }
+  }
+
+  const ideas = normalizeIdeas(parsed, type, n);
+  // Si el modelo respondió pero no se pudo sacar nada usable, no devolvemos una
+  // lista vacía: el usuario ya pagó el texto.
+  if (!ideas.length) return { ideas: ideasFromTemplate({ tema, type, n }), engine: 'plantillas' };
+  return { ideas, engine: hasGemini() ? 'gemini' : 'groq' };
+}
+
+/**
+ * Limpia lo que devolvió el modelo.
+ *
+ * Tolera que se le escape un guion, un número, un emoji o una comilla al
+ * principio, y descarta lo que claramente no es una idea (una línea de tres
+ * letras, o un párrafo de publicación de 200 caracteres).
+ */
+function normalizeIdeas(parsed, tipoPedido, max) {
+  const raw = Array.isArray(parsed?.ideas)
+    ? parsed.ideas
+    : Array.isArray(parsed)
+      ? parsed
+      : [];
+  const vistas = new Set();
+  const out = [];
+
+  for (const item of raw) {
+    const crudo = typeof item === 'string' ? item : item?.title;
+    let title = String(crudo ?? '')
+      .replace(/^\s*(?:\d+[.)-]|[-*•–—])\s*/, '')
+      .replace(/[\p{Extended_Pictographic}]/gu, '')
+      .replace(/#[\p{L}\p{N}_]+/gu, '')
+      .replace(/\s+/g, ' ')
+      .replace(/^["“”'‘’]+|["“”'‘’]+$/g, '')
+      .trim()
+      .replace(/[.;,!]+$/, '');
+    if (title.length < 8 || title.length > 140) continue;
+    // Un texto con saltos de línea o muy largo es una publicación, no una idea.
+    if (title.split(/\s+/).length > 20) continue;
+
+    title = title.charAt(0).toUpperCase() + title.slice(1);
+    const clave = title.toLowerCase();
+    if (vistas.has(clave)) continue;
+    vistas.add(clave);
+
+    const tipo =
+      tipoPedido && IDEA_TYPES[tipoPedido]
+        ? tipoPedido
+        : IDEA_TYPES[item?.type]
+          ? item.type
+          : null;
+
+    const note = String(item?.note ?? '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 180);
+
+    out.push({ type: tipo, title, note: note || undefined });
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+/**
+ * Respaldo SIN modelo. No pretende ser bueno: pretende ser honesto y usable en
+ * desarrollo sin claves. Son plantillas de ACCIÓN (no de publicación), así que
+ * al menos siguen siendo ideas y no copys.
+ */
+function ideasFromTemplate({ tema, type, n }) {
+  const t = tema.replace(/\.$/, '');
+  const banco = {
+    reel: [`Graba un video corto mostrando ${t}`, `Filma el antes y después de ${t}`],
+    foto: [`Publica una foto que resuma ${t}`, `Arma un carrusel con 3 detalles de ${t}`],
+    historia: [`Sube a historias una encuesta sobre ${t}`, `Muestra en historias el día a día de ${t}`],
+    promo: [`Anuncia una promoción de ${t} por tiempo limitado`, `Lanza un combo relacionado con ${t}`],
+    educativo: [`Explica en 3 puntos cómo funciona ${t}`, `Desmiente un mito común sobre ${t}`],
+    testimonio: [`Comparte el testimonio de un cliente de ${t}`, `Graba a un cliente contando su experiencia con ${t}`],
+    detras: [`Muestra cómo se prepara ${t} paso a paso`, `Presenta al equipo detrás de ${t}`],
+    fecha: [`Aprovecha la próxima fecha del calendario para ${t}`, `Prepara una publicación de temporada sobre ${t}`],
+  };
+  const tipos = type && banco[type] ? [type] : Object.keys(banco);
+  const out = [];
+  let vuelta = 0;
+  while (out.length < n && vuelta < 4) {
+    for (const tipo of tipos) {
+      const lista = banco[tipo];
+      const title = lista[vuelta % lista.length];
+      if (!out.some((i) => i.title === title)) out.push({ type: tipo, title });
+      if (out.length >= n) break;
+    }
+    vuelta++;
+  }
+  return out;
+}
+
+/* ========================================================================== */
 /*  TEXTO — hashtags                                                          */
 /* ========================================================================== */
 

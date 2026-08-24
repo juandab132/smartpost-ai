@@ -3,6 +3,7 @@ import cors from 'cors';
 import express from 'express';
 import {
   engineInfo,
+  generateIdeas,
   generateImage,
   generatePost,
   improveImagePrompt,
@@ -56,6 +57,28 @@ app.post(
       network: req.body?.network,
       tone: req.body?.tone,
       variants: req.body?.variants,
+    });
+  }),
+);
+
+/**
+ * POST /ideas → { ideas: [{ type, title, note }], engine }
+ *
+ * IDEAS, no publicaciones. Ver el comentario de `generateIdeas` en brain.js:
+ * esto existe porque el tablero de ideas estaba llamando a /generate y devolvía
+ * copys terminados, indistinguibles de la pantalla de publicaciones.
+ */
+app.post(
+  '/ideas',
+  handler('ideas', (req) => {
+    const topic = String(req.body?.topic ?? '').trim();
+    if (!topic) throw new Error('Falta el campo "topic"');
+    console.log(`💡 /ideas — "${topic.slice(0, 50)}" (tipo: ${req.body?.type ?? 'variado'})`);
+    return generateIdeas({
+      topic,
+      type: req.body?.type,
+      network: req.body?.network,
+      count: req.body?.count,
     });
   }),
 );
